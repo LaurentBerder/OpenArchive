@@ -1788,4 +1788,3 @@ fn test_password_problems_are_reported_plainly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
