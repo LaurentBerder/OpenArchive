@@ -219,10 +219,10 @@ impl SevenZHandler {
                     continue;
                 };
                 total_bytes = total_bytes.saturating_add(f.size());
-                if let Some(parent) = target_path.parent() {
-                    if !dir_set.contains(parent) {
-                        dir_set.insert(parent.to_path_buf());
-                    }
+                if let Some(parent) = target_path.parent()
+                    && !dir_set.contains(parent)
+                {
+                    dir_set.insert(parent.to_path_buf());
                 }
             }
         }
@@ -560,7 +560,7 @@ fn extract_blocks_parallel(
 
                             if entry.size() <= MAX_BUFFERED_ENTRY {
                                 let reserved = entry.size() as usize;
-                                if !budget.reserve(reserved, &first_err) {
+                                if !budget.reserve(reserved, first_err) {
                                     return Ok(false);
                                 }
 

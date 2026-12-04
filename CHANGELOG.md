@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archives are opened by their content first and their extension second, so a misnamed archive still opens; detection checks full signatures and validates TAR headers.
 - `l` and `t` honour the file names they are given.
 - `-ao` modes other than `a`, `s` and `u` are rejected instead of ignored.
+- No clippy warnings left (`cargo clippy --all-targets -- -D warnings` passes); no behaviour change.
 
 ### Security
 - Extraction refuses archives with entry names that would escape the output directory (`..`, absolute paths, drive and stream prefixes on Windows), before writing anything.
