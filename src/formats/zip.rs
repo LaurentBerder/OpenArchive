@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use chrono::{Datelike, Timelike};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, ErrorKind, Seek, Write};
@@ -42,6 +41,8 @@ struct ZipItem {
 /// unknown or outside the format's 1980–2107 range; the entry then gets the
 /// time the archive is written.
 fn zip_time(metadata: &fs::Metadata) -> Option<zip::DateTime> {
+    use chrono::{Datelike, Timelike};
+
     let local = chrono::DateTime::<chrono::Local>::from(metadata.modified().ok()?);
     zip::DateTime::from_date_and_time(
         u16::try_from(local.year()).ok()?,

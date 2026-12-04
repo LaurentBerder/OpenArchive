@@ -1305,6 +1305,58 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[test]
+fn test_zip_entries_keep_their_modification_dates() {
+    use chrono::{DateTime, Datelike, Local, Timelike};
+
+    let dir = "test_zip_dates";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(format!("{dir}/src/sub")).unwrap();
+    let when = DateTime::from_timestamp(1_614_834_368, 0).unwrap(); // 2021-03-04 05:06:08 UTC
+    let names = ["f0.bin", "sub/f1.bin", "f2.bin", "sub/f3.bin"];
+    for (i, name) in names.iter().enumerate() {
+        let path = format!("{dir}/src/{name}");
+        fs::write(&path, vec![i as u8; 64 * 1024]).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(when.into()).unwrap();
+    }
+    // Folders can only be opened (to set their date) with FILE_FLAG_BACKUP_SEMANTICS.
+    #[cfg(windows)]
+    for folder in ["src/sub", "src"] {
+        use std::os::windows::fs::OpenOptionsExt;
+        let handle = fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(format!("{dir}/{folder}")).unwrap();
+        handle.set_modified(when.into()).unwrap();
+    }
+    // Zip stores local time with 2-second precision.
+    let local = when.with_timezone(&Local);
+    let expected = (local.year() as u16, local.month() as u8, local.day() as u8, local.hour() as u8, local.minute() as u8, local.second() as u8);
+
+    let exe = env!("CARGO_BIN_EXE_openarchive");
+    // Sequential; parallel in-memory batches; parallel batches spilled to temp files.
+    let cases: [(&str, &str, Option<&str>); 3] =
+        [("sequential", "-mmt=1", None), ("parallel", "-mmt=4", Some("100000")), ("spill", "-mmt=4", Some("1000"))];
+    for (label, threads, batch_bytes) in cases {
+        let archive = format!("{label}.zip");
+        let mut create = Command::new(exe);
+        create.current_dir(dir).args(["a", &archive, "src", threads]);
+        if let Some(bytes) = batch_bytes {
+            create.env("OPENARCHIVE_ZIP_BATCH_BYTES", bytes);
+        }
+        assert!(create.output().unwrap().status.success(), "{label}: create");
+
+        let mut zip = zip::ZipArchive::new(fs::File::open(format!("{dir}/{archive}")).unwrap()).unwrap();
+        for i in 0..zip.len() {
+            let entry = zip.by_index_raw(i).unwrap();
+            if entry.is_dir() && cfg!(not(windows)) {
+                continue; // folder dates are only set on Windows above
+            }
+            let time = entry.last_modified().expect("entry has a date");
+            let got = (time.year(), time.month(), time.day(), time.hour(), time.minute(), time.second());
+            assert_eq!(got, expected, "{label}: {}", entry.name());
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn test_zip_password_encrypts_entries() {
     let dir = "test_zip_password";
     let _ = fs::remove_dir_all(dir);
@@ -1737,54 +1789,3 @@ fn test_password_problems_are_reported_plainly() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn test_zip_entries_keep_their_modification_dates() {
-    use chrono::{DateTime, Datelike, Local, Timelike};
-
-    let dir = "test_zip_dates";
-    let _ = fs::remove_dir_all(dir);
-    fs::create_dir_all(format!("{dir}/src/sub")).unwrap();
-    let when = DateTime::from_timestamp(1_614_834_368, 0).unwrap(); // 2021-03-04 05:06:08 UTC
-    let names = ["f0.bin", "sub/f1.bin", "f2.bin", "sub/f3.bin"];
-    for (i, name) in names.iter().enumerate() {
-        let path = format!("{dir}/src/{name}");
-        fs::write(&path, vec![i as u8; 64 * 1024]).unwrap();
-        fs::File::options().write(true).open(&path).unwrap().set_modified(when.into()).unwrap();
-    }
-    // Folders can only be opened (to set their date) with FILE_FLAG_BACKUP_SEMANTICS.
-    #[cfg(windows)]
-    for folder in ["src/sub", "src"] {
-        use std::os::windows::fs::OpenOptionsExt;
-        let handle = fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(format!("{dir}/{folder}")).unwrap();
-        handle.set_modified(when.into()).unwrap();
-    }
-    // Zip stores local time with 2-second precision.
-    let local = when.with_timezone(&Local);
-    let expected = (local.year() as u16, local.month() as u8, local.day() as u8, local.hour() as u8, local.minute() as u8, local.second() as u8);
-
-    let exe = env!("CARGO_BIN_EXE_openarchive");
-    // Sequential; parallel in-memory batches; parallel batches spilled to temp files.
-    let cases: [(&str, &str, Option<&str>); 3] =
-        [("sequential", "-mmt=1", None), ("parallel", "-mmt=4", Some("100000")), ("spill", "-mmt=4", Some("1000"))];
-    for (label, threads, batch_bytes) in cases {
-        let archive = format!("{label}.zip");
-        let mut create = Command::new(exe);
-        create.current_dir(dir).args(["a", &archive, "src", threads]);
-        if let Some(bytes) = batch_bytes {
-            create.env("OPENARCHIVE_ZIP_BATCH_BYTES", bytes);
-        }
-        assert!(create.output().unwrap().status.success(), "{label}: create");
-
-        let mut zip = zip::ZipArchive::new(fs::File::open(format!("{dir}/{archive}")).unwrap()).unwrap();
-        for i in 0..zip.len() {
-            let entry = zip.by_index_raw(i).unwrap();
-            if entry.is_dir() && cfg!(not(windows)) {
-                continue; // folder dates are only set on Windows above
-            }
-            let time = entry.last_modified().expect("entry has a date");
-            let got = (time.year(), time.month(), time.day(), time.hour(), time.minute(), time.second());
-            assert_eq!(got, expected, "{label}: {}", entry.name());
-        }
-    }
-    let _ = fs::remove_dir_all(dir);
-}
