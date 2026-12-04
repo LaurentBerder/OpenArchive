@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- GUI (Windows): drag selected items out of an open archive onto Explorer or the desktop to extract them there. Dropping extracts them to a temp folder first; Explorer then copies them with its own progress and overwrite questions.
 - Wildcards `*` and `?` in file names for every command, also on Windows where the shell does not expand them: `a` picks the files to add (stored without the folder part, like 7-Zip), `x`, `e`, `l` and `t` pick archive entries. Case-insensitive on Windows only.
 - `-r` now makes wildcards also match in subfolders (`-r-`: top level only); it was parsed but ignored before.
 - Overwrite handling: the CLI asks for each existing file like 7-Zip (Yes / No / Always / Skip all / Auto rename all / Quit; exit code 255 on Quit) and never blocks without a terminal; `-y` and `-aoa` overwrite, `-aos` skips, `-aou` renames the new file. The GUI asks once before extracting: Overwrite all / Skip existing / Keep both / Cancel.
