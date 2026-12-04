@@ -1736,3 +1736,28 @@ fn test_password_problems_are_reported_plainly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_list_shows_dates_and_banner_shows_package_version() {
+    use chrono::{DateTime, Local};
+
+    let dir = PathBuf::from("test_data_list_dates");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/a.txt"), b"a").unwrap();
+    let when = DateTime::from_timestamp(1_614_834_367, 0).unwrap(); // 2021-03-04 05:06:07 UTC
+    fs::File::options().write(true).open(dir.join("src/a.txt")).unwrap().set_modified(when.into()).unwrap();
+
+    let (code, _, stderr) = run_in(&dir, &["a", "arc.7z", "src"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, _) = run_in(&dir, &["l", "arc.7z"]);
+    assert_eq!(code, 0);
+
+    // 7-Zip prints local time.
+    let expected = when.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string();
+    let line = stdout.lines().find(|l| l.ends_with("a.txt")).expect("a.txt listed");
+    assert!(line.starts_with(&expected), "{line}");
+    assert!(stdout.contains(&format!("OpenArchive (R) {} [x64]", env!("CARGO_PKG_VERSION"))), "{stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

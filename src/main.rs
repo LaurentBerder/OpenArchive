@@ -6,6 +6,7 @@ use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use anyhow::Result;
+use chrono::{DateTime, Local, Utc};
 
 use openarchive::cli::{CliArgs, Command};
 use openarchive::core::inputs::expand;
@@ -82,7 +83,7 @@ fn conflicts_for(args: &CliArgs) -> Conflicts {
 use openarchive::gui::run_gui;
 
 fn print_banner() {
-    println!("\nOpenArchive (R) 0.1.0 [x64] : A High-Performance Rust Archive Engine");
+    println!("\nOpenArchive (R) {} [x64] : A High-Performance Rust Archive Engine", env!("CARGO_PKG_VERSION"));
     println!("Copyright (c) 2026 OpenArchive contributors\n");
 }
 
@@ -113,6 +114,15 @@ fn print_help() {
     println!("  -ao{{a|s|u}}   : Existing files: a=overwrite all, s=skip, u=rename new files");
     println!();
     println!("Supported Formats: .7z, .zip, .tar, .tar.gz, .tar.bz2, .tar.xz");
+}
+
+/// An entry's modification time for `l`, in local time like 7-Zip
+/// (`2026-12-04 15:30:00`), or blanks of the same width when unknown.
+fn list_date(modified: Option<DateTime<Utc>>) -> String {
+    match modified {
+        Some(time) => time.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => " ".repeat(19),
+    }
 }
 
 /// 7-Zip's exit code for a fatal error.
@@ -259,7 +269,7 @@ fn run(args: CliArgs) -> Result<()> {
 
             for entry in &entries {
                 let attr = if entry.is_dir { "D...." } else { "....A" };
-                let date_str = "                   ";
+                let date_str = list_date(entry.modified);
                 let comp_str = match entry.compressed_size {
                     Some(cs) => format!("{:>12}", cs),
                     None => "            ".to_string(),

@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-md` now accepts the 4 GB maximum (`-md=32`, `-md=4g`) instead of silently failing to parse.
 - 7z extraction peak memory is now bounded by a 64 MB queue budget instead of an item count that could scale with thread count and file size.
 - Removed redundant metadata syscalls and per-file 64 KB buffer allocations on small-file archive creation and extraction paths.
+- `l` now shows each entry's modification date and time (local time, like 7-Zip) instead of a blank column; zip, 7z and TAR readers now report entry dates.
+- 7z listings flag entries whose content is encrypted; they were always reported as unencrypted.
+- The CLI banner and the GUI "About" note show the package version instead of a hardcoded `0.1.0`.
 
 ---
 
