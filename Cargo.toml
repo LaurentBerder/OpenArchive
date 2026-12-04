@@ -1,6 +1,6 @@
 [package]
 name = "openarchive"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Laurent Berder"]
 description = "A modern, high-performance, modular Rust-backed equivalent of 7-Zip"

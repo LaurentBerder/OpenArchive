@@ -8,7 +8,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.99-orange?logo=rust"/>
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"/>
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows%20x86__64-informational?logo=windows"/>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-green"/>
+  <img alt="Version" src="https://img.shields.io/badge/version-0.2.0-green"/>
 </p>
 
 <p align="center">
@@ -113,6 +113,7 @@ Launch the GUI by running `openarchive-gui.exe` (or `openarchive.exe --gui`).
 
 - **Extract whole archive** — select the archive root and choose Extract
 - **Extract selected items** — select specific entries then Extract
+- **Drag & drop out** (Windows) — drag selected entries onto Explorer or the desktop to extract them there
 - **Notification toasts** — brief on-screen feedback for operations
 - **Properties window** — displays size, path, compression ratio, and more
 

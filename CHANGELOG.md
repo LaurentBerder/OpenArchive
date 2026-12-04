@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] — 2026-12-04
+
 ### Added
 - GUI (Windows): drag selected items out of an open archive onto Explorer or the desktop to extract them there. Dropping extracts them to a temp folder first; Explorer then copies them with its own progress and overwrite questions.
 - Wildcards `*` and `?` in file names for every command, also on Windows where the shell does not expand them: `a` picks the files to add (stored without the folder part, like 7-Zip), `x`, `e`, `l` and `t` pick archive entries. Case-insensitive on Windows only.
@@ -116,5 +120,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wix/main.wxs` WiX source for the MSI installer
 - `.gitignore` excluding `target/` and `wix314-tools/`
 
-[Unreleased]: https://github.com/LaurentBerder/OpenArchive/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/LaurentBerder/OpenArchive/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/LaurentBerder/OpenArchive/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LaurentBerder/OpenArchive/releases/tag/v0.1.0
