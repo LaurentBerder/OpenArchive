@@ -1504,13 +1504,12 @@ impl eframe::App for OpenArchiveGui {
 
                 ui.separator();
 
-                if ui.button(RichText::new("📂 Open Archive").size(14.0)).clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
+                if ui.button(RichText::new("📂 Open Archive").size(14.0)).clicked()
+                    && let Some(file) = rfd::FileDialog::new()
                         .add_filter("Supported Archives (*.7z, *.zip, *.tar, *.tar.gz, *.tar.bz2, *.tar.xz)", &["7z", "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz"])
                         .pick_file()
-                    {
-                        self.open_archive_from_path(file);
-                    }
+                {
+                    self.open_archive_from_path(file);
                 }
             });
 
@@ -1528,18 +1527,18 @@ impl eframe::App for OpenArchiveGui {
                         .desired_width(ui.available_width() - 80.0)
                         .interactive(false),
                 );
-                if ui.button("Browse...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.navigate_to(NavLocation::Disk(dir));
-                    }
+                if ui.button("Browse...").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.navigate_to(NavLocation::Disk(dir));
                 }
             });
 
             // Notification toast
-            if let Some((msg, time)) = &self.notification {
-                if time.elapsed().as_secs() < 3 {
-                    ui.label(RichText::new(format!("ℹ {}", msg)).color(Color32::from_rgb(40, 180, 240)));
-                }
+            if let Some((msg, time)) = &self.notification
+                && time.elapsed().as_secs() < 3
+            {
+                ui.label(RichText::new(format!("ℹ {}", msg)).color(Color32::from_rgb(40, 180, 240)));
             }
 
             ui.add_space(4.0);
@@ -1651,11 +1650,10 @@ impl eframe::App for OpenArchiveGui {
                             action_to_take = Some(ContextAction::Open(item.clone()));
                             ui.close_menu();
                         }
-                        if !item.is_dir && !item.is_archive {
-                            if ui.button("⚙ Open With...").clicked() {
-                                action_to_take = Some(ContextAction::OpenWith(item.clone()));
-                                ui.close_menu();
-                            }
+                        if !item.is_dir && !item.is_archive && ui.button("⚙ Open With...").clicked()
+                        {
+                            action_to_take = Some(ContextAction::OpenWith(item.clone()));
+                            ui.close_menu();
                         }
                         ui.separator();
                         let extract_label = if item.is_dir { "📤 Extract Folder..." } else { "📤 Extract File..." };

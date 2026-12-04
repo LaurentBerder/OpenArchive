@@ -123,44 +123,44 @@ impl CliArgs {
             }
 
             // Switches
-            if arg.starts_with("-o") {
-                let val = arg[2..].trim_start_matches('=').to_string();
+            if let Some(rest) = arg.strip_prefix("-o") {
+                let val = rest.trim_start_matches('=').to_string();
                 if !val.is_empty() {
                     output_dir = PathBuf::from(val);
                 } else if i + 1 < raw.len() {
                     i += 1;
                     output_dir = PathBuf::from(&raw[i]);
                 }
-            } else if arg.starts_with("-p") {
-                let val = arg[2..].trim_start_matches('=').to_string();
+            } else if let Some(rest) = arg.strip_prefix("-p") {
+                let val = rest.trim_start_matches('=').to_string();
                 if !val.is_empty() {
                     password = Some(val);
                 } else if i + 1 < raw.len() {
                     i += 1;
                     password = Some(raw[i].clone());
                 }
-            } else if arg.starts_with("-mx") {
-                let val = arg[3..].trim_start_matches('=').trim().to_string();
+            } else if let Some(rest) = arg.strip_prefix("-mx") {
+                let val = rest.trim_start_matches('=').trim().to_string();
                 if !val.is_empty() {
                     if let Ok(lvl) = val.parse::<u8>() {
                         compression_level = lvl.clamp(0, 9);
                     }
-                } else if i + 1 < raw.len() {
-                    if let Ok(lvl) = raw[i + 1].trim().parse::<u8>() {
-                        i += 1;
-                        compression_level = lvl.clamp(0, 9);
-                    }
+                } else if i + 1 < raw.len()
+                    && let Ok(lvl) = raw[i + 1].trim().parse::<u8>()
+                {
+                    i += 1;
+                    compression_level = lvl.clamp(0, 9);
                 }
-            } else if arg.starts_with("-md") {
-                let val = arg[3..].trim_start_matches('=').trim().to_string();
+            } else if let Some(rest) = arg.strip_prefix("-md") {
+                let val = rest.trim_start_matches('=').trim().to_string();
                 if !val.is_empty() {
                     dict_size = parse_dict_size(&val);
                 } else if i + 1 < raw.len() {
                     i += 1;
                     dict_size = parse_dict_size(&raw[i]);
                 }
-            } else if arg.starts_with("-ms") {
-                let val = arg[3..].trim_start_matches('=').trim().to_lowercase();
+            } else if let Some(rest) = arg.strip_prefix("-ms") {
+                let val = rest.trim_start_matches('=').trim().to_lowercase();
                 if val.is_empty() || val == "on" || val == "+" || val == "yes" {
                     solid = true;
                 } else if val == "off" || val == "-" || val == "no" || val == "e" {
@@ -179,8 +179,8 @@ impl CliArgs {
                         solid = false;
                     }
                 }
-            } else if arg.starts_with("-mmt") {
-                let val = arg[4..].trim_start_matches('=').trim().to_lowercase();
+            } else if let Some(rest) = arg.strip_prefix("-mmt") {
+                let val = rest.trim_start_matches('=').trim().to_lowercase();
                 if val.is_empty() || val == "on" || val == "+" || val == "yes" {
                     let count = crate::core::available_threads();
                     threads = Some(count);
@@ -350,7 +350,7 @@ mod tests {
 
         assert_eq!(args.compression_level, 9);
         assert_eq!(args.dict_size, Some(32 * 1024 * 1024));
-        assert_eq!(args.solid, false);
+        assert!(!args.solid);
         assert_eq!(args.threads, Some(4));
     }
 

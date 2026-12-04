@@ -92,7 +92,8 @@ fn zip_batch_limit(num_threads: usize) -> u64 {
     // 8 workers; with 12 threads each batch is ~21 MB and all 12 workers run.
     let per_worker = (MAX_INFLIGHT_BYTES / num_threads.max(1) as u64).max(1);
 
-    requested.min(per_worker).min(MAX_INFLIGHT_BYTES).max(1)
+    // `per_worker` is at least 1, so the bounds are ordered.
+    requested.clamp(1, per_worker.min(MAX_INFLIGHT_BYTES))
 }
 
 fn batch_bytes(batch: &[ZipItem]) -> u64 {

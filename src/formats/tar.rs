@@ -119,10 +119,10 @@ impl TarHandler {
                 let Some(target_path) = options.conflicts.resolve(&target_path)? else {
                     continue;
                 };
-                if let Some(parent) = target_path.parent() {
-                    if !dirs.contains(parent) {
-                        dirs.insert(parent.to_path_buf());
-                    }
+                if let Some(parent) = target_path.parent()
+                    && !dirs.contains(parent)
+                {
+                    dirs.insert(parent.to_path_buf());
                 }
                 files.push(TarIndexItem {
                     offset: entry.raw_file_position(),
