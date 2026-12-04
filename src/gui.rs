@@ -1476,7 +1476,7 @@ impl eframe::App for OpenArchiveGui {
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About OpenArchive").clicked() {
-                        self.show_notification("OpenArchive 0.1.0 — Modern Rust Archive Manager");
+                        self.show_notification(concat!("OpenArchive ", env!("CARGO_PKG_VERSION"), " — Modern Rust Archive Manager"));
                         ui.close_menu();
                     }
                 });

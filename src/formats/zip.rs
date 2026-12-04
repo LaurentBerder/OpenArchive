@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, ErrorKind, Seek, Write};
@@ -142,6 +143,15 @@ impl ZipHandler {
     }
 }
 
+/// A zip (MS-DOS) timestamp as a UTC date. It carries no time zone; like
+/// 7-Zip and Windows, it is read as local time. `None` when invalid.
+fn dos_time_to_utc(time: zip::DateTime) -> Option<DateTime<Utc>> {
+    let naive = NaiveDate::from_ymd_opt(time.year().into(), time.month().into(), time.day().into())?
+        .and_hms_opt(time.hour().into(), time.minute().into(), time.second().into())?;
+    // `earliest` picks a time in a DST overlap; a time in a DST gap does not exist.
+    Some(naive.and_local_timezone(Local).earliest()?.with_timezone(&Utc))
+}
+
 impl ArchiveReader for ZipHandler {
     fn list(&mut self) -> Result<Vec<ArchiveEntry>> {
         let file = File::open(&self.path)
@@ -156,7 +166,7 @@ impl ArchiveReader for ZipHandler {
                 size: file.size(),
                 compressed_size: Some(file.compressed_size()),
                 is_dir: file.is_dir(),
-                modified: None,
+                modified: file.last_modified().and_then(dos_time_to_utc),
                 crc32: Some(file.crc32() as u64),
                 encrypted: file.encrypted(),
             });
@@ -599,6 +609,21 @@ impl ArchiveWriter for ZipHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_dates_are_read_as_local_time() {
+        let path = std::env::temp_dir().join(format!("openarchive-zipdate-{}.zip", std::process::id()));
+        let time = zip::DateTime::from_date_and_time(2021, 3, 4, 5, 6, 8).unwrap();
+        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        writer.start_file("a.txt", SimpleFileOptions::default().last_modified_time(time)).unwrap();
+        writer.write_all(b"a").unwrap();
+        writer.finish().unwrap();
+
+        let entries = ZipHandler::new(&path, None).list().unwrap();
+        let local = entries[0].modified.expect("date read").with_timezone(&Local).naive_local();
+        assert_eq!(local.to_string(), "2021-03-04 05:06:08");
+        let _ = fs::remove_file(&path);
+    }
 
     fn item(size: u64) -> ZipItem {
         ZipItem {

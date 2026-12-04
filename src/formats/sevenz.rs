@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use lzma_rust2::{DICT_SIZE_MAX, DICT_SIZE_MIN, LzmaOptions};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options};
 use sevenz_rust2::{
@@ -163,16 +164,19 @@ impl SevenZHandler {
         let reader = SzReader::open(&self.path, pass)
             .with_context(|| format!("Failed to open 7z archive: {}", self.path.display()))?;
 
+        let archive = reader.archive();
         let mut entries = Vec::new();
-        for f in reader.archive().files.iter() {
+        for (index, f) in archive.files.iter().enumerate() {
             entries.push(ArchiveEntry {
                 name: f.name().to_string(),
                 size: f.size(),
                 compressed_size: None, // 7z stores solid block compressed sizes
                 is_dir: f.is_directory(),
-                modified: None,
+                modified: if f.has_last_modified_date { nt_time_to_utc(f.last_modified_date().into()) } else { None },
                 crc32: if f.has_crc { Some(f.crc) } else { None },
-                encrypted: false,
+                // Content encryption of the entry's block; with encrypted
+                // headers the listing needs the password anyway.
+                encrypted: archive.is_file_encrypted(index),
             });
         }
 
@@ -429,6 +433,16 @@ impl SevenZHandler {
 
         Ok(())
     }
+}
+
+/// A Windows file time (100 ns ticks since 1601-01-01 UTC) as a UTC date, or
+/// `None` when it is out of range.
+fn nt_time_to_utc(ticks: u64) -> Option<DateTime<Utc>> {
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    const SECS_1601_TO_1970: i64 = 11_644_473_600;
+    let secs = i64::try_from(ticks / TICKS_PER_SEC).ok()? - SECS_1601_TO_1970;
+    let nanos = (ticks % TICKS_PER_SEC) as u32 * 100;
+    DateTime::from_timestamp(secs, nanos)
 }
 
 impl ArchiveReader for SevenZHandler {
@@ -996,6 +1010,14 @@ impl ArchiveWriter for SevenZHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nt_time_converts_to_utc() {
+        assert_eq!(nt_time_to_utc(116_444_736_000_000_000), DateTime::from_timestamp(0, 0));
+        // 2021-03-04 05:06:07.5 UTC
+        assert_eq!(nt_time_to_utc(132_593_079_675_000_000), DateTime::from_timestamp(1_614_834_367, 500_000_000));
+        assert_eq!(nt_time_to_utc(0), DateTime::from_timestamp(-11_644_473_600, 0));
+    }
 
     #[test]
     fn level_zero_uses_copy() {

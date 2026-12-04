@@ -662,4 +662,46 @@ mod tests {
         assert!(existing_targets(&archive, None, &options, Some(&filter)).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ── Listing details: dates (OA-10) and 7z encryption (OA-23) ────────────
+
+    use chrono::{DateTime, Utc};
+
+    /// A folder with `src/a.txt` last modified at `when`.
+    fn dated_input(tag: &str, when: DateTime<Utc>) -> PathBuf {
+        let dir = temp_dir(tag);
+        let file = std::fs::File::options().write(true).open(dir.join("src/a.txt")).unwrap();
+        file.set_modified(when.into()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn listing_reports_modification_dates() {
+        let when = DateTime::from_timestamp(1_614_834_367, 0).unwrap(); // 2021-03-04 05:06:07 UTC
+        for ext in ["7z", "tar", "tar.gz"] {
+            let dir = dated_input(&format!("dates-{}", ext.replace('.', "")), when);
+            let archive = dir.join(format!("out.{ext}"));
+            create_archive(&archive, &[dir.join("src")], &CompressionOptions::default()).unwrap();
+
+            let entries = get_reader(&archive, None).unwrap().list().unwrap();
+            let file = entries.iter().find(|e| e.name.ends_with("a.txt")).expect("a.txt listed");
+            assert_eq!(file.modified, Some(when), "{ext}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn sevenz_listing_reports_encrypted_entries() {
+        for password in [None, Some("pw")] {
+            let dir = temp_dir(&format!("enc-list-{}", password.is_some()));
+            let archive = dir.join("out.7z");
+            let options = CompressionOptions { password: password.map(String::from), ..Default::default() };
+            create_archive(&archive, &[dir.join("src")], &options).unwrap();
+
+            let entries = get_reader(&archive, password.map(String::from)).unwrap().list().unwrap();
+            let file = entries.iter().find(|e| e.name.ends_with("a.txt")).expect("a.txt listed");
+            assert_eq!(file.encrypted, password.is_some(), "password={password:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

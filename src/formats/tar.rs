@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use bzip2::Compression as BzCompression;
+use chrono::DateTime;
 use bzip2::read::MultiBzDecoder;
 use bzip2::write::BzEncoder;
 use flate2::Compression as GzCompression;
@@ -246,13 +247,18 @@ impl ArchiveReader for TarHandler {
             let path_str = entry.path()?.to_string_lossy().to_string();
             let is_dir = entry.header().entry_type().is_dir();
             let size = entry.size();
+            let modified = entry
+                .header()
+                .mtime()
+                .ok()
+                .and_then(|secs| DateTime::from_timestamp(i64::try_from(secs).ok()?, 0));
 
             entries.push(ArchiveEntry {
                 name: path_str,
                 size,
                 compressed_size: None,
                 is_dir,
-                modified: None,
+                modified,
                 crc32: None,
                 encrypted: false,
             });
