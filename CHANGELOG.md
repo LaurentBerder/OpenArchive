@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File-name filters on extraction match exact paths (and folder contents) instead of any name containing the text.
 - TAR hard links are extracted as copies, and symbolic links and special entries are skipped with a warning instead of being written as empty files.
 - Multi-member gzip and multi-stream bzip2 TAR files are read completely.
+- Zip archives store each file's and folder's own modification date (local time, like 7-Zip) instead of the time the archive was created.
 - GUI: the Test button actually tests the archive; 7z folders are listed once; arrow keys in an empty folder no longer panic; copying folders from disk works and disk errors are reported.
 - `-mmt` now changes 7z compression wall-clock time instead of only changing solid-block boundaries.
 - ZIP parallel compression can no longer accumulate an unbounded reorder buffer; in-flight batch data is capped at 256 MB.

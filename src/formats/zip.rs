@@ -33,6 +33,35 @@ struct ZipItem {
     path: PathBuf,
     name: String,
     size: u64,
+    /// The file's modification time, if zip can store it.
+    modified: Option<zip::DateTime>,
+}
+
+/// A file's modification time as a zip (MS-DOS) timestamp: local time, as
+/// zip stores no time zone (7-Zip and Windows do the same). `None` when
+/// unknown or outside the format's 1980–2107 range; the entry then gets the
+/// time the archive is written.
+fn zip_time(metadata: &fs::Metadata) -> Option<zip::DateTime> {
+    use chrono::{Datelike, Timelike};
+
+    let local = chrono::DateTime::<chrono::Local>::from(metadata.modified().ok()?);
+    zip::DateTime::from_date_and_time(
+        u16::try_from(local.year()).ok()?,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    )
+    .ok()
+}
+
+/// `options` with the entry's own modification time, when known.
+fn dated<'k>(options: FileOptions<'k, ()>, modified: Option<zip::DateTime>) -> FileOptions<'k, ()> {
+    match modified {
+        Some(time) => options.last_modified_time(time),
+        None => options,
+    }
 }
 
 /// A prepared batch that was larger than the in-memory batch budget and was
@@ -360,7 +389,7 @@ fn write_zip_batch<W: Write + Seek>(
     file_options: FileOptions<'_, ()>,
 ) -> Result<()> {
     for item in batch {
-        writer.start_file(item.name.clone(), file_options)?;
+        writer.start_file(item.name.clone(), dated(file_options, item.modified))?;
         file_io::copy_file_to(&item.path, item.size, writer)?;
     }
     Ok(())
@@ -546,20 +575,21 @@ impl ArchiveWriter for ZipHandler {
         let dir_options =
             SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-        let mut dir_entries: Vec<String> = Vec::new();
+        let mut dir_entries: Vec<(String, Option<zip::DateTime>)> = Vec::new();
         let mut file_items: Vec<ZipItem> = Vec::new();
 
         for source in inputs::sources(files)? {
             if source.is_dir {
-                dir_entries.push(format!("{}/", source.name));
+                dir_entries.push((format!("{}/", source.name), zip_time(&source.metadata)));
             } else {
-                file_items.push(ZipItem { path: source.path, name: source.name, size: source.metadata.len() });
+                let modified = zip_time(&source.metadata);
+                file_items.push(ZipItem { path: source.path, name: source.name, size: source.metadata.len(), modified });
             }
         }
 
         // Add all directory entries first
-        for dir_name in dir_entries {
-            writer.add_directory(dir_name, dir_options)?;
+        for (dir_name, modified) in dir_entries {
+            writer.add_directory(dir_name, dated(dir_options, modified))?;
         }
 
         if file_items.is_empty() {
@@ -580,7 +610,7 @@ impl ArchiveWriter for ZipHandler {
             // Sequential streaming path for small archives and single-file
             // archives.
             for item in file_items {
-                writer.start_file(item.name, file_options)?;
+                writer.start_file(item.name, dated(file_options, item.modified))?;
                 file_io::copy_file_to(&item.path, item.size, &mut writer)?;
             }
         } else {
@@ -631,6 +661,7 @@ mod tests {
             path: PathBuf::new(),
             name: String::new(),
             size,
+            modified: None,
         }
     }
 
