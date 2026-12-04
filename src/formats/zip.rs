@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, ErrorKind, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use zip::write::{FileOptions, SimpleFileOptions};
@@ -183,7 +184,8 @@ impl ArchiveReader for ZipHandler {
         // 1. Collect directories and filtered file entries
         let mut dirs_to_create: HashSet<PathBuf> = HashSet::new();
         dirs_to_create.insert(options.output_dir.clone());
-        let mut files_to_extract: Vec<(usize, PathBuf, u64)> = Vec::new();
+        let mut files_to_extract: Vec<(usize, PathBuf, u64, Option<SystemTime>)> = Vec::new();
+        let mut dir_dates = file_io::DirDates::default();
 
         for i in 0..archive.len() {
             // Metadata only: `by_index` would also build a decompressor
@@ -200,8 +202,10 @@ impl ArchiveReader for ZipHandler {
                 continue;
             };
 
+            let modified = file.last_modified().and_then(dos_time_to_utc).map(SystemTime::from);
             if file.is_dir() {
                 if !options.flat {
+                    dir_dates.push(target_path.clone(), modified);
                     dirs_to_create.insert(target_path);
                 }
             } else {
@@ -215,12 +219,12 @@ impl ArchiveReader for ZipHandler {
                         dirs_to_create.insert(parent.to_path_buf());
                     }
                 }
-                files_to_extract.push((i, target_path, file.size()));
+                files_to_extract.push((i, target_path, file.size(), modified));
             }
         }
 
         if let Some(progress) = &options.progress {
-            let total = files_to_extract.iter().fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
+            let total = files_to_extract.iter().fold(0u64, |acc, (_, _, size, _)| acc.saturating_add(*size));
             progress.set_total(total);
         }
 
@@ -230,6 +234,7 @@ impl ArchiveReader for ZipHandler {
         }
 
         if files_to_extract.is_empty() {
+            dir_dates.apply();
             return Ok(());
         }
 
@@ -240,13 +245,13 @@ impl ArchiveReader for ZipHandler {
 
         if num_threads <= 1 || files_to_extract.len() <= 1 {
             // Sequential path
-            for (i, target_path, size) in files_to_extract {
+            for (i, target_path, size, modified) in files_to_extract {
                 let mut file = if let Some(p) = pass {
                     archive.by_index_decrypt(i, p.as_bytes())?
                 } else {
                     archive.by_index(i)?
                 };
-                file_io::copy_to_file(&mut file, &target_path, size, options.progress.as_deref())?;
+                file_io::copy_to_file(&mut file, &target_path, size, modified, options.progress.as_deref())?;
             }
         } else {
             // Parallel extraction: each worker thread has an independent archive handle
@@ -289,14 +294,14 @@ impl ArchiveReader for ZipHandler {
                             if idx >= files_ref.len() {
                                 break;
                             }
-                            let (entry_idx, ref target_path, size) = files_ref[idx];
+                            let (entry_idx, ref target_path, size, modified) = files_ref[idx];
                             let res: Result<()> = (|| {
                                 let mut file = if let Some(ref p) = pass {
                                     arch.by_index_decrypt(entry_idx, p.as_bytes())?
                                 } else {
                                     arch.by_index(entry_idx)?
                                 };
-                                file_io::copy_to_file(&mut file, target_path, size, options.progress.as_deref())?;
+                                file_io::copy_to_file(&mut file, target_path, size, modified, options.progress.as_deref())?;
                                 Ok(())
                             })();
 
@@ -317,6 +322,7 @@ impl ArchiveReader for ZipHandler {
             }
         }
 
+        dir_dates.apply();
         Ok(())
     }
 
