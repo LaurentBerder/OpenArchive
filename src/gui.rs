@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, FontId, Key, PointerButton, Rect, RichText, Sense, Vec2};
 
 use crate::core::{ArchiveEntry, ArchiveFormat, Conflicts, EntryFilter, ExtractOptions, OverwriteMode, Progress};
@@ -193,6 +193,12 @@ pub struct OpenArchiveGui {
     drag_select_start: Option<egui::Pos2>,
     /// Current pointer position while the button is held.
     drag_select_current: Option<egui::Pos2>,
+    /// Where the primary button went down on a selected archive row: moving
+    /// from there drags the selection out to Explorer (OA-31).
+    drag_out_start: Option<egui::Pos2>,
+    /// The drag-out gesture was recognised this frame; it starts once the
+    /// frame's list is drawn.
+    drag_out_requested: bool,
 
     status_message: String,
 
@@ -381,6 +387,8 @@ impl OpenArchiveGui {
             focus_index: None,
             drag_select_start: None,
             drag_select_current: None,
+            drag_out_start: None,
+            drag_out_requested: false,
             status_message: "Ready".to_string(),
             notification: None,
             properties_item: None,
@@ -569,17 +577,37 @@ impl OpenArchiveGui {
     /// the pointer moves [`RUBBER_BAND_THRESHOLD`] away. A plain click never
     /// becomes a band, so it cannot overwrite what the click (or Ctrl/Shift-
     /// click) handler selected in the same frame.
+    ///
+    /// In an archive (on Windows), a press on a row that is already selected
+    /// starts a drag-out of the selection instead (OA-31), once the pointer
+    /// moved as far: it sets `drag_out_requested`.
     fn update_rubber_band(&mut self, frame: PointerFrame, list_area: Rect, row_rects: &[(usize, Rect)]) {
         if let Some(pos) = frame.pressed_at {
-            self.drag_select_start = list_area.contains(pos).then_some(pos);
+            let on_selected_row = row_rects
+                .iter()
+                .any(|(idx, rect)| rect.contains(pos) && self.selected_indices.contains(idx));
+            if self.drag_out_available() && list_area.contains(pos) && on_selected_row {
+                self.drag_out_start = Some(pos);
+                self.drag_select_start = None;
+            } else {
+                self.drag_out_start = None;
+                self.drag_select_start = list_area.contains(pos).then_some(pos);
+            }
             self.drag_select_current = None;
         }
         if frame.primary_down {
+            if let (Some(start), Some(hover)) = (self.drag_out_start, frame.hover)
+                && start.distance(hover) >= RUBBER_BAND_THRESHOLD
+            {
+                self.drag_out_start = None;
+                self.drag_out_requested = true;
+            }
             if self.drag_select_start.is_some() {
                 self.drag_select_current = frame.hover;
             }
             return;
         }
+        self.drag_out_start = None;
         if let Some(band) = self.rubber_band_rect() {
             self.apply_rubber_band(band, row_rects, frame.additive);
         }
@@ -601,6 +629,74 @@ impl OpenArchiveGui {
         } else {
             self.status_message = format!("{} of {} items selected", n, self.items.len());
         }
+    }
+
+    // ─── Drag-out (OA-31) ────────────────────────────────────────────────────
+
+    /// Items can be dragged out of an open archive to Explorer (Windows).
+    fn drag_out_available(&self) -> bool {
+        cfg!(windows) && matches!(self.current_location, NavLocation::Archive { .. })
+    }
+
+    /// The selected rows of the open archive as archive paths, in list order.
+    fn selected_archive_paths(&self) -> Vec<String> {
+        let NavLocation::Archive { internal_prefix, .. } = &self.current_location else {
+            return Vec::new();
+        };
+        let mut indices: Vec<usize> = self.selected_indices.iter().copied().collect();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .filter_map(|idx| self.items.get(idx))
+            .map(|item| archive_item_path(internal_prefix, &item.name))
+            .collect()
+    }
+
+    /// Drags the selection out of the archive until the user drops or
+    /// cancels it. Blocks this (UI) thread meanwhile, as any Windows drag
+    /// does; dropping extracts the items first (see [`extract_for_drag`]).
+    fn drag_out_selection(&mut self) {
+        // The button is released inside the drag loop, which keeps that event:
+        // forget the gesture now so nothing is left half-done.
+        self.drag_out_start = None;
+        self.drag_select_start = None;
+        self.drag_select_current = None;
+
+        let NavLocation::Archive { archive_path, .. } = self.current_location.clone() else {
+            return;
+        };
+        let names = self.selected_archive_paths();
+        if names.is_empty() {
+            return;
+        }
+        let dir = new_drag_dir();
+        let paths: Vec<PathBuf> = names.iter().map(|name| drag_target(&dir, name)).collect();
+        let password = self.passwords.get(&archive_path).cloned();
+
+        #[cfg(windows)]
+        {
+            let archive = archive_path.clone();
+            let prepare: crate::drag_out::Prepare =
+                Box::new(move || extract_for_drag(&archive, password.clone(), &dir, &names));
+            let count = paths.len();
+            match crate::drag_out::drag_files(&paths, prepare) {
+                Ok(crate::drag_out::Outcome::Dropped) => {
+                    let what = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
+                    self.show_notification(format!("Extracted {what} for the drop"));
+                }
+                Ok(crate::drag_out::Outcome::Cancelled) => {}
+                Err(err) => {
+                    let message = match password_problem(&err) {
+                        Some(_) => "This archive needs a password: extract once with it, then drag again".to_string(),
+                        None => format!("Drag failed: {err:#}"),
+                    };
+                    self.status_message = message.clone();
+                    self.show_notification(message);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (archive_path, paths, password, dir);
     }
 
     // ─── Misc helpers ────────────────────────────────────────────────────────
@@ -1317,6 +1413,74 @@ fn archive_item_path(internal_prefix: &str, name: &str) -> String {
     format!("{}{}", internal_prefix.replace('\\', "/"), name)
 }
 
+/// Temp folders that dragged items are extracted to before Explorer copies
+/// them.
+fn drag_root() -> PathBuf {
+    std::env::temp_dir().join("OpenArchive").join("drag")
+}
+
+/// A new, unused folder under [`drag_root`] for one drag.
+fn new_drag_dir() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    drag_root().join(format!("{}-{nanos}", std::process::id()))
+}
+
+/// Where the archive item `name` (`a/b/c.txt`) lands in `dir`: its path in
+/// the archive, with native separators.
+fn drag_target(dir: &Path, name: &str) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    path.extend(name.split('/').filter(|part| !part.is_empty()));
+    path
+}
+
+/// How long the temp copies of dropped items are kept. Explorer copies them
+/// after the drop, possibly in the background, so they cannot be removed at
+/// once; older ones are removed by later drags.
+const DRAG_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Extracts the archive items `names` into `dir`, keeping their archive
+/// paths, so the paths the drag offered exist when Explorer copies them.
+fn extract_for_drag(archive: &Path, password: Option<String>, dir: &Path, names: &[String]) -> anyhow::Result<()> {
+    remove_old_drag_dirs(&drag_root(), DRAG_DIR_MAX_AGE);
+    fs::create_dir_all(dir)?;
+    let options = ExtractOptions {
+        output_dir: dir.to_path_buf(),
+        password: password.clone(),
+        // Skipped links and the like are reported here rather than on stderr.
+        progress: Some(Arc::new(Progress::new())),
+        ..Default::default()
+    };
+    let filter = EntryFilter::paths(names.iter().map(String::as_str));
+    get_reader(archive, password)?.extract(&options, Some(&filter))?;
+    for name in names {
+        if !drag_target(dir, name).exists() {
+            anyhow::bail!("{name} was not found in the archive");
+        }
+    }
+    Ok(())
+}
+
+/// Removes the drag folders in `root` older than `max_age` (best effort).
+fn remove_old_drag_dirs(root: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 // ─── Archive entry filter ─────────────────────────────────────────────────────
 
 fn filter_archive_entries(all: &[ArchiveEntry], prefix: &str) -> Vec<DisplayItem> {
@@ -1740,6 +1904,9 @@ impl eframe::App for OpenArchiveGui {
                 // address bar do not start a band.
                 let list_area = ui.clip_rect();
                 self.update_rubber_band(frame, list_area, &row_rects);
+                if std::mem::take(&mut self.drag_out_requested) {
+                    self.drag_out_selection();
+                }
 
                 // Draw the band once it is a drag, not a click.
                 if let Some(band) = self.rubber_band_rect() {
@@ -2577,5 +2744,142 @@ mod disk_copy_tests {
         assert!(app.items.is_empty());
         assert!(app.status_message.starts_with("Cannot read"), "{}", app.status_message);
         assert!(app.notification.is_some());
+    }
+}
+
+#[cfg(test)]
+mod drag_out_tests {
+    use super::*;
+    use crate::core::CompressionOptions;
+    use crate::formats::create_archive;
+
+    /// `src/a.txt`, `src/sub/b.txt` and `src/sub/c.txt` in a `.{ext}`.
+    fn archive(tag: &str, ext: &str, password: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("openarchive-dragout-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        for file in ["src/a.txt", "src/sub/b.txt", "src/sub/c.txt"] {
+            fs::write(dir.join(file), file.as_bytes()).unwrap();
+        }
+        let archive = dir.join(format!("x.{ext}"));
+        let options = CompressionOptions { password: password.map(String::from), ..Default::default() };
+        create_archive(&archive, &[dir.join("src")], &options).unwrap();
+        (dir, archive)
+    }
+
+    #[test]
+    fn dropped_items_are_extracted_where_the_drag_said() {
+        for ext in ["zip", "7z", "tar.gz"] {
+            let (dir, archive) = archive(&format!("ok-{}", ext.replace('.', "")), ext, None);
+            let target = dir.join("drag");
+            let names = ["src/sub".to_string(), "src/a.txt".to_string()];
+            extract_for_drag(&archive, None, &target, &names).unwrap();
+
+            // The paths offered to Explorer: native separators, then the content.
+            assert_eq!(drag_target(&target, "src/sub"), target.join("src").join("sub"));
+            assert_eq!(fs::read(drag_target(&target, "src/a.txt")).unwrap(), b"src/a.txt", "{ext}");
+            assert_eq!(fs::read(drag_target(&target, "src/sub/c.txt")).unwrap(), b"src/sub/c.txt", "{ext}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn dropping_fails_plainly_for_missing_items_and_passwords() {
+        let (dir, archive) = archive("fail", "7z", Some("pw"));
+        let err = extract_for_drag(&archive, Some("pw".into()), &dir.join("d1"), &["nope.txt".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("nope.txt was not found"), "{err:#}");
+
+        let err = extract_for_drag(&archive, Some("wrong".into()), &dir.join("d2"), &["src/a.txt".to_string()])
+            .unwrap_err();
+        assert!(password_problem(&err).is_some(), "{err:#}");
+        extract_for_drag(&archive, Some("pw".into()), &dir.join("d3"), &["src/a.txt".to_string()]).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_drag_folders_are_removed() {
+        let root = std::env::temp_dir().join(format!("openarchive-dragroot-{}", std::process::id()));
+        fs::create_dir_all(root.join("old/sub")).unwrap();
+        fs::write(root.join("old/sub/f"), b"x").unwrap();
+        remove_old_drag_dirs(&root, Duration::from_secs(3600));
+        assert!(root.join("old").exists(), "recent folders are kept");
+        std::thread::sleep(Duration::from_millis(20));
+        remove_old_drag_dirs(&root, Duration::from_millis(1));
+        assert!(!root.join("old").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ── Gesture ──────────────────────────────────────────────────────────────
+
+    const ROW_H: f32 = 24.0;
+
+    fn rows(n: usize) -> Vec<(usize, Rect)> {
+        (0..n)
+            .map(|i| (i, Rect::from_min_size(egui::pos2(0.0, 100.0 + ROW_H * i as f32), Vec2::new(300.0, ROW_H))))
+            .collect()
+    }
+
+    fn center(i: usize) -> egui::Pos2 {
+        egui::pos2(150.0, 100.0 + ROW_H * i as f32 + ROW_H / 2.0)
+    }
+
+    fn list() -> Rect {
+        Rect::from_min_max(egui::pos2(0.0, 70.0), egui::pos2(300.0, 600.0))
+    }
+
+    /// Press at `from`, move to `to`; returns whether a drag-out was asked
+    /// for, then releases.
+    fn press_and_move(app: &mut OpenArchiveGui, from: egui::Pos2, to: egui::Pos2) -> bool {
+        let rows = rows(4);
+        let frame = |pressed_at, primary_down, hover| PointerFrame { pressed_at, primary_down, hover, additive: false };
+        app.update_rubber_band(frame(Some(from), true, Some(from)), list(), &rows);
+        app.update_rubber_band(frame(None, true, Some(to)), list(), &rows);
+        let requested = std::mem::take(&mut app.drag_out_requested);
+        app.update_rubber_band(frame(None, false, Some(to)), list(), &rows);
+        requested
+    }
+
+    fn app(in_archive: bool) -> (PathBuf, OpenArchiveGui) {
+        let dir = std::env::temp_dir().join(format!("openarchive-draggesture-{in_archive}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            fs::write(dir.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let mut app = OpenArchiveGui::with_location(NavLocation::Disk(dir.clone()), None);
+        if in_archive {
+            // Rows stay as listed; only the location decides whether items can be dragged out.
+            app.current_location = NavLocation::Archive { archive_path: dir.join("x.zip"), internal_prefix: "src/".into() };
+        }
+        app.selected_indices = [1, 2].into_iter().collect();
+        (dir, app)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dragging_a_selected_archive_row_drags_the_selection_out() {
+        let (dir, mut app) = app(true);
+        assert!(!press_and_move(&mut app, center(1), center(1) + Vec2::new(2.0, 0.0)), "a click is not a drag");
+        assert!(press_and_move(&mut app, center(1), center(3)));
+        // The selection is what gets dragged: no rubber band replaced it.
+        let mut selected: Vec<usize> = app.selected_indices.iter().copied().collect();
+        selected.sort_unstable();
+        assert_eq!(selected, [1, 2]);
+        let names = app.selected_archive_paths();
+        assert_eq!(names, [format!("src/{}", app.items[1].name), format!("src/{}", app.items[2].name)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_elsewhere_still_draws_a_rubber_band() {
+        // From an unselected row in an archive, and from a selected row on disk.
+        for (in_archive, from) in [(true, 0), (false, 1)] {
+            let (dir, mut app) = app(in_archive);
+            assert!(!press_and_move(&mut app, center(from), center(3) + Vec2::new(0.0, 5.0)));
+            let mut selected: Vec<usize> = app.selected_indices.iter().copied().collect();
+            selected.sort_unstable();
+            assert_eq!(selected, (from..4).collect::<Vec<_>>(), "in_archive={in_archive}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
