@@ -704,4 +704,115 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    // ── Extracted files keep their dates (OA-30) ─────────────────────────────
+
+    use std::time::SystemTime;
+
+    /// 2021-03-04 05:06:08 UTC: whole even seconds, so zip's 2-second
+    /// precision keeps it exactly.
+    fn entry_date() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_614_834_368)
+    }
+
+    const DATED_FILES: [&str; 3] = ["src/a.txt", "src/sub/b.txt", "src/big.bin"];
+
+    /// `src/` with files and folders all dated [`entry_date`], archived as
+    /// `.{ext}` (zip by hand, as our zip writer only stores dates since OA-29).
+    fn dated_archive(tag: &str, ext: &str, solid: bool) -> (PathBuf, PathBuf) {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), b"b").unwrap();
+        let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("src/big.bin"), &big).unwrap();
+        for file in DATED_FILES {
+            let handle = std::fs::File::options().write(true).open(dir.join(file)).unwrap();
+            handle.set_modified(entry_date()).unwrap();
+        }
+        let mut folders = crate::core::io::DirDates::default();
+        folders.push(dir.join("src"), Some(entry_date()));
+        folders.push(dir.join("src/sub"), Some(entry_date()));
+        folders.apply();
+
+        let archive = dir.join(format!("d.{ext}"));
+        if ext == "zip" {
+            use ::zip::write::SimpleFileOptions;
+            use chrono::{Datelike, Local, Timelike};
+            let local = chrono::DateTime::<Local>::from(entry_date());
+            let time = ::zip::DateTime::from_date_and_time(
+                local.year() as u16, local.month() as u8, local.day() as u8,
+                local.hour() as u8, local.minute() as u8, local.second() as u8,
+            )
+            .unwrap();
+            let options = SimpleFileOptions::default().last_modified_time(time);
+            let mut writer = ::zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            writer.add_directory("src/", options).unwrap();
+            writer.add_directory("src/sub/", options).unwrap();
+            for file in DATED_FILES {
+                writer.start_file(file, options).unwrap();
+                std::io::Write::write_all(&mut writer, &std::fs::read(dir.join(file)).unwrap()).unwrap();
+            }
+            writer.finish().unwrap();
+        } else {
+            let options = CompressionOptions { solid, threads: Some(4), ..Default::default() };
+            create_archive(&archive, &[dir.join("src")], &options).unwrap();
+        }
+        (dir, archive)
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn extracted_files_and_folders_keep_their_dates() {
+        // Non-solid 7z has one block per file, so 4 threads take the
+        // block-parallel path; plain TAR with 4 threads the indexed path.
+        let archives = [("zip", true), ("7z", true), ("7z", false), ("tar", true), ("tar.gz", true)];
+        for (ext, solid) in archives {
+            let (dir, archive) = dated_archive(&format!("keepdates-{}-{solid}", ext.replace('.', "")), ext, solid);
+            for threads in [1, 4] {
+                for flat in [false, true] {
+                    let label = format!("{ext} solid={solid} t{threads} flat={flat}");
+                    let out = dir.join(format!("out-{threads}-{flat}"));
+                    let options =
+                        ExtractOptions { output_dir: out.clone(), flat, threads: Some(threads), ..Default::default() };
+                    get_reader(&archive, None).unwrap().extract(&options, None).unwrap();
+
+                    for file in DATED_FILES {
+                        let path = if flat { out.join(Path::new(file).file_name().unwrap()) } else { out.join(file) };
+                        assert_eq!(modified(&path), entry_date(), "{label}: {file}");
+                    }
+                    if !flat {
+                        // Set after their files were written into them.
+                        assert_eq!(modified(&out.join("src")), entry_date(), "{label}: src/");
+                        assert_eq!(modified(&out.join("src/sub")), entry_date(), "{label}: src/sub/");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn renamed_files_keep_their_dates_and_skipped_ones_are_untouched() {
+        use crate::core::{Conflicts, OverwriteMode};
+        let (dir, archive) = dated_archive("keepdates-conflicts", "7z", true);
+        let out = dir.join("out");
+        std::fs::create_dir_all(out.join("src")).unwrap();
+        std::fs::write(out.join("src/a.txt"), b"old").unwrap();
+        let before = modified(&out.join("src/a.txt"));
+
+        for mode in [OverwriteMode::Skip, OverwriteMode::Rename] {
+            let options = ExtractOptions {
+                output_dir: out.clone(),
+                conflicts: Arc::new(Conflicts::new(mode)),
+                ..Default::default()
+            };
+            get_reader(&archive, None).unwrap().extract(&options, None).unwrap();
+            assert_eq!(modified(&out.join("src/a.txt")), before, "{mode:?}: existing file untouched");
+        }
+        assert_eq!(modified(&out.join("src/a (1).txt")), entry_date(), "renamed copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

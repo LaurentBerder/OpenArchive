@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
@@ -197,6 +198,7 @@ impl SevenZHandler {
         // 1. Directory pre-creation up front: avoid per-file filesystem collision & overhead
         let mut dir_set: HashSet<PathBuf> = HashSet::new();
         dir_set.insert(options.output_dir.clone());
+        let mut dir_dates = file_io::DirDates::default();
         let mut total_bytes = 0u64;
 
         for f in reader.archive().files.iter() {
@@ -214,6 +216,7 @@ impl SevenZHandler {
 
             if f.is_directory() {
                 if !options.flat {
+                    dir_dates.push(target_path.clone(), entry_time(f));
                     dir_set.insert(target_path);
                 }
             } else {
@@ -246,14 +249,9 @@ impl SevenZHandler {
             // Independent blocks can be decoded in parallel. Flat extraction
             // stays on the ordered path because duplicate basenames would race.
             drop(reader);
-            return extract_blocks_parallel(
-                &self.path,
-                &pass,
-                block_count,
-                num_threads,
-                options,
-                filter,
-            );
+            extract_blocks_parallel(&self.path, &pass, block_count, num_threads, options, filter)?;
+            dir_dates.apply();
+            return Ok(());
         }
 
         if num_threads <= 1 {
@@ -275,7 +273,7 @@ impl SevenZHandler {
                         return Ok(true);
                     };
 
-                    file_io::copy_to_file(stream, &target_path, entry.size(), options.progress.as_deref())?;
+                    file_io::copy_to_file(stream, &target_path, entry.size(), entry_time(entry), options.progress.as_deref())?;
                 }
 
                 Ok(true)
@@ -285,7 +283,7 @@ impl SevenZHandler {
             // Decompressor streams small/medium files into a bounded queue;
             // a worker pool writes them in parallel, decoupling disk I/O from LZMA2 decoding.
             let bound = (num_threads * 4).max(8);
-            let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, usize)>(bound);
+            let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, usize, Option<SystemTime>)>(bound);
             let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
             let rx = Arc::new(Mutex::new(rx));
             let budget = Arc::new(ByteBudget::new(MAX_QUEUED_BYTES));
@@ -304,12 +302,12 @@ impl SevenZHandler {
                                 let guard = rx.lock().unwrap();
                                 guard.recv().ok()
                             };
-                            let Some((target_path, data, reserved)) = task else {
+                            let Some((target_path, data, reserved, modified)) = task else {
                                 break;
                             };
 
                             let res: Result<()> =
-                                file_io::write_buffer(&target_path, &data, options.progress.as_deref()).map_err(Into::into);
+                                file_io::write_buffer(&target_path, &data, modified, options.progress.as_deref()).map_err(Into::into);
 
                             if let Err(e) = res {
                                 {
@@ -360,7 +358,7 @@ impl SevenZHandler {
                                 return Err(e.into());
                             }
 
-                            let mut item = (target_path, data, reserved);
+                            let mut item = (target_path, data, reserved, entry_time(entry));
                             loop {
                                 if first_err.lock().unwrap().is_some() {
                                     budget.release(item.2);
@@ -381,7 +379,7 @@ impl SevenZHandler {
                         } else {
                             // Large files streamed directly; small ones were
                             // handled by the bounded pipeline above.
-                            file_io::copy_to_file(stream, &target_path, entry.size(), options.progress.as_deref())?;
+                            file_io::copy_to_file(stream, &target_path, entry.size(), entry_time(entry), options.progress.as_deref())?;
                         }
                     }
 
@@ -403,6 +401,7 @@ impl SevenZHandler {
             }
         }
 
+        dir_dates.apply();
         Ok(())
     }
 
@@ -433,6 +432,14 @@ impl SevenZHandler {
 
         Ok(())
     }
+}
+
+/// An entry's modification time, if the archive stores one.
+fn entry_time(entry: &SzEntry) -> Option<SystemTime> {
+    if !entry.has_last_modified_date {
+        return None;
+    }
+    nt_time_to_utc(entry.last_modified_date().into()).map(SystemTime::from)
 }
 
 /// A Windows file time (100 ns ticks since 1601-01-01 UTC) as a UTC date, or
@@ -485,7 +492,7 @@ fn extract_blocks_parallel(
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let budget = Arc::new(ByteBudget::new(MAX_QUEUED_BYTES));
     let write_lock = Mutex::new(());
-    let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, usize)>(4);
+    let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>, usize, Option<SystemTime>)>(4);
 
     std::thread::scope(|scope| {
         // Single writer thread.
@@ -494,7 +501,7 @@ fn extract_blocks_parallel(
             let budget = budget.clone();
             let write_lock = &write_lock;
             scope.spawn(move || {
-                while let Ok((target_path, data, reserved)) = rx.recv() {
+                while let Ok((target_path, data, reserved, modified)) = rx.recv() {
                     if first_err.lock().unwrap().is_some() {
                         budget.release(reserved);
                         break;
@@ -502,7 +509,7 @@ fn extract_blocks_parallel(
 
                     let result = {
                         let _guard = write_lock.lock().unwrap();
-                        file_io::write_buffer(&target_path, &data, options.progress.as_deref())
+                        file_io::write_buffer(&target_path, &data, modified, options.progress.as_deref())
                     };
                     budget.release(reserved);
 
@@ -584,7 +591,7 @@ fn extract_blocks_parallel(
                                     return Err(e.into());
                                 }
 
-                                if tx.send((target_path, data, reserved)).is_err() {
+                                if tx.send((target_path, data, reserved, entry_time(entry))).is_err() {
                                     budget.release(reserved);
                                     return Ok(false);
                                 }
@@ -596,7 +603,7 @@ fn extract_blocks_parallel(
                                 if first_err.lock().unwrap().is_some() {
                                     return Ok(false);
                                 }
-                                file_io::copy_to_file(stream, &target_path, entry.size(), options.progress.as_deref())?;
+                                file_io::copy_to_file(stream, &target_path, entry.size(), entry_time(entry), options.progress.as_deref())?;
                             }
                         }
 

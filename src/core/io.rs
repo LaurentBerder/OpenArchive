@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -290,10 +291,14 @@ fn copy_file_with<W: Write>(
 /// If the copy fails or is cancelled, the partly written file is removed so
 /// a truncated file is never left looking complete. Errors creating or
 /// writing the file are [`WriteError`]s; read errors are returned as is.
+///
+/// `modified`, the entry's date in the archive, is given to the file once it
+/// is written (see [`set_file_modified`]).
 pub(crate) fn copy_to_file<R: Read + ?Sized>(
     reader: &mut R,
     path: &Path,
     size: u64,
+    modified: Option<SystemTime>,
     progress: Option<&Progress>,
 ) -> io::Result<()> {
     if let Some(progress) = progress {
@@ -304,14 +309,21 @@ pub(crate) fn copy_to_file<R: Read + ?Sized>(
     if result.is_err() {
         drop(file);
         let _ = std::fs::remove_file(path);
+        return result;
     }
-    result
+    set_file_modified(&file.inner, modified);
+    Ok(())
 }
 
 /// Write an entry that is already fully decoded in memory. Avoids a
 /// `BufWriter` allocation and an extra copy for small-file extraction.
 /// Failures are [`WriteError`]s.
-pub(crate) fn write_buffer(path: &Path, data: &[u8], progress: Option<&Progress>) -> io::Result<()> {
+pub(crate) fn write_buffer(
+    path: &Path,
+    data: &[u8],
+    modified: Option<SystemTime>,
+    progress: Option<&Progress>,
+) -> io::Result<()> {
     if let Some(progress) = progress {
         progress.check()?;
     }
@@ -321,10 +333,58 @@ pub(crate) fn write_buffer(path: &Path, data: &[u8], progress: Option<&Progress>
         let _ = std::fs::remove_file(path);
         return Err(WriteError::wrap(path, err));
     }
+    set_file_modified(&file, modified);
     if let Some(progress) = progress {
         progress.add(data.len() as u64);
     }
     Ok(())
+}
+
+/// Gives an extracted file the date its entry has in the archive, after its
+/// content is written (writing would change it again). Best effort, as with
+/// 7-Zip: a file system that refuses the date keeps the extraction time.
+fn set_file_modified(file: &File, modified: Option<SystemTime>) {
+    if let Some(time) = modified {
+        let _ = file.set_modified(time);
+    }
+}
+
+/// Folder dates to restore once everything is extracted: writing a file
+/// changes its folder's date, so they are set last, deepest folder first.
+#[derive(Default)]
+pub(crate) struct DirDates(Vec<(PathBuf, SystemTime)>);
+
+impl DirDates {
+    pub(crate) fn push(&mut self, dir: PathBuf, modified: Option<SystemTime>) {
+        if let Some(time) = modified {
+            self.0.push((dir, time));
+        }
+    }
+
+    /// Sets the dates (best effort, like file dates).
+    pub(crate) fn apply(mut self) {
+        self.0.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.components().count()));
+        for (dir, time) in self.0 {
+            if let Ok(handle) = open_dir_for_dates(&dir) {
+                let _ = handle.set_modified(time);
+            }
+        }
+    }
+}
+
+/// Opens a folder so its date can be set. Windows needs write access and
+/// `FILE_FLAG_BACKUP_SEMANTICS` to open a folder at all.
+fn open_dir_for_dates(dir: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(dir)
+    }
 }
 
 /// Size of each block handed from a read-ahead thread to its consumer.
@@ -559,7 +619,7 @@ mod tests {
         let progress = Progress::new();
         let size = 3 * 1024 * 1024;
         let mut reader = CancellingReader { remaining: size, handed_out: 0, cancel_after: usize::MAX, progress: &progress };
-        copy_to_file(&mut reader, &path, size as u64, Some(&progress)).unwrap();
+        copy_to_file(&mut reader, &path, size as u64, None, Some(&progress)).unwrap();
         assert_eq!(progress.done(), size as u64);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size as u64);
         let _ = std::fs::remove_file(&path);
@@ -572,7 +632,7 @@ mod tests {
         let size = 8 * 1024 * 1024;
         let mut reader = CancellingReader { remaining: size, handed_out: 0, cancel_after: 1024 * 1024, progress: &progress };
 
-        let err = copy_to_file(&mut reader, &path, size as u64, Some(&progress)).unwrap_err();
+        let err = copy_to_file(&mut reader, &path, size as u64, None, Some(&progress)).unwrap_err();
         assert!(err.get_ref().is_some_and(|inner| inner.is::<crate::core::Cancelled>()), "{err}");
         assert!(!path.exists(), "partial file must be removed");
         // It stopped soon after the cancel, not at the end.
@@ -585,8 +645,8 @@ mod tests {
         let progress = Progress::new();
         progress.cancel();
         let path = temp_path("small");
-        assert!(write_buffer(&path, b"data", Some(&progress)).is_err());
-        assert!(copy_to_file(&mut &b"data"[..], &path, 4, Some(&progress)).is_err());
+        assert!(write_buffer(&path, b"data", None, Some(&progress)).is_err());
+        assert!(copy_to_file(&mut &b"data"[..], &path, 4, None, Some(&progress)).is_err());
         assert!(!path.exists());
         assert!(drain(&mut &b"data"[..], Some(&progress)).is_err());
     }

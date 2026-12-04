@@ -13,6 +13,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write, empty};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tar::{EntryType, Header};
 
@@ -29,6 +30,12 @@ struct TarIndexItem {
     offset: u64,
     size: u64,
     target: PathBuf,
+    modified: Option<SystemTime>,
+}
+
+/// An entry's modification time from its header, if valid.
+fn header_time(header: &Header) -> Option<SystemTime> {
+    header.mtime().ok().and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
 }
 
 /// Concurrent writes of large files tend to be slower on Windows with
@@ -83,6 +90,7 @@ impl TarHandler {
 
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         dirs.insert(options.output_dir.clone());
+        let mut dir_dates = file_io::DirDates::default();
         let mut files: Vec<TarIndexItem> = Vec::new();
         let mut targets: HashSet<PathBuf> = HashSet::new();
 
@@ -108,6 +116,7 @@ impl TarHandler {
             };
 
             if entry_type.is_dir() {
+                dir_dates.push(target_path.clone(), header_time(entry.header()));
                 dirs.insert(target_path);
             } else if entry_type.is_file() {
                 if !targets.insert(target_path.clone()) {
@@ -128,6 +137,7 @@ impl TarHandler {
                     offset: entry.raw_file_position(),
                     size: entry.size(),
                     target: target_path,
+                    modified: header_time(entry.header()),
                 });
             } else {
                 return Ok(false);
@@ -138,6 +148,7 @@ impl TarHandler {
             for dir in &dirs {
                 fs::create_dir_all(dir)?;
             }
+            dir_dates.apply();
             return Ok(true);
         }
 
@@ -163,8 +174,9 @@ impl TarHandler {
             for item in &files {
                 source.seek(SeekFrom::Start(item.offset))?;
                 let mut reader = Read::by_ref(&mut source).take(item.size);
-                file_io::copy_to_file(&mut reader, &item.target, item.size, options.progress.as_deref())?;
+                file_io::copy_to_file(&mut reader, &item.target, item.size, item.modified, options.progress.as_deref())?;
             }
+            dir_dates.apply();
             return Ok(true);
         }
 
@@ -212,7 +224,7 @@ impl TarHandler {
                                 None
                             };
                             let mut reader = Read::by_ref(&mut source).take(item.size);
-                            file_io::copy_to_file(&mut reader, &item.target, item.size, options.progress.as_deref())?;
+                            file_io::copy_to_file(&mut reader, &item.target, item.size, item.modified, options.progress.as_deref())?;
                             Ok(())
                         })();
 
@@ -232,6 +244,7 @@ impl TarHandler {
             return Err(err);
         }
 
+        dir_dates.apply();
         Ok(true)
     }
 }
@@ -289,6 +302,7 @@ impl ArchiveReader for TarHandler {
         // Files written by this run (target -> where it was written, which
         // differs when renamed): the only valid hard-link sources.
         let mut extracted: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut dir_dates = file_io::DirDates::default();
 
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -311,10 +325,14 @@ impl ArchiveReader for TarHandler {
             else {
                 continue;
             };
+            let modified = header_time(entry.header());
 
             if entry_type.is_dir() {
-                if !options.flat && known_dirs.insert(target_path.clone()) {
-                    fs::create_dir_all(&target_path)?;
+                if !options.flat {
+                    if known_dirs.insert(target_path.clone()) {
+                        fs::create_dir_all(&target_path)?;
+                    }
+                    dir_dates.push(target_path, modified);
                 }
                 continue;
             }
@@ -327,7 +345,7 @@ impl ArchiveReader for TarHandler {
                     };
                     create_parent(&write_to, &mut known_dirs)?;
                     let size = entry.size();
-                    file_io::copy_to_file(&mut entry, &write_to, size, options.progress.as_deref())?;
+                    file_io::copy_to_file(&mut entry, &write_to, size, modified, options.progress.as_deref())?;
                     extracted.insert(target_path, write_to);
                 }
                 EntryType::Link => {
@@ -348,7 +366,7 @@ impl ArchiveReader for TarHandler {
                             create_parent(&write_to, &mut known_dirs)?;
                             let size = fs::metadata(&source)?.len();
                             let mut reader = File::open(&source)?;
-                            file_io::copy_to_file(&mut reader, &write_to, size, options.progress.as_deref())?;
+                            file_io::copy_to_file(&mut reader, &write_to, size, modified, options.progress.as_deref())?;
                             extracted.insert(target_path, write_to);
                         }
                         None => warn(
@@ -373,6 +391,7 @@ impl ArchiveReader for TarHandler {
             }
         }
 
+        dir_dates.apply();
         Ok(())
     }
 

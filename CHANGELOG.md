@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CLI: a missing or wrong password is reported as "Password required: use -p{password}" or "Wrong password" instead of the library's internal error (`PasswordRequired`, `MaybeBadPassword(...)`). Fatal errors exit with code 2, like 7-Zip, and paths in messages use `\` consistently on Windows.
 - Extracting an encrypted 7z where a file cannot be written (full disk, permissions) reports the write error instead of asking for the password again.
 - Existing files are no longer replaced silently on extraction, and `-y` now has an effect.
+- Extracted files and folders keep the modification date stored in the archive (zip, 7z, TAR; every extraction path, including `e`) instead of getting the time of extraction, like 7-Zip.
 - File-name filters on extraction match exact paths (and folder contents) instead of any name containing the text.
 - TAR hard links are extracted as copies, and symbolic links and special entries are skipped with a warning instead of being written as empty files.
 - Multi-member gzip and multi-stream bzip2 TAR files are read completely.
