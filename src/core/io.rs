@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use memmap2::{Mmap, MmapOptions};
@@ -84,9 +84,10 @@ pub(crate) const SMALL_FILE_THRESHOLD: u64 = 64 * 1024;
 /// A small buffer still amortizes the 4 KB reads used by the 7z encoder.
 pub(crate) const SMALL_READ_BUFFER: usize = 8 * 1024;
 
-/// Files at or above this size are mapped instead of read through a buffer.
-/// Mapping avoids repeated read syscalls and the associated copies for very
-/// large single files. `OPENARCHIVE_MMAP_THRESHOLD_MB=0` disables mapping.
+/// Files at or above this size are mapped instead of read through a buffer
+/// (Windows only, see [`MMAP_ALLOWED`]). Mapping avoids repeated read
+/// syscalls and the associated copies for very large single files.
+/// `OPENARCHIVE_MMAP_THRESHOLD_MB=0` disables mapping.
 const DEFAULT_MMAP_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn mmap_threshold() -> u64 {
@@ -238,39 +239,49 @@ pub(crate) fn read_buffer_capacity(size: u64) -> usize {
     }
 }
 
+/// Whether large inputs may be memory-mapped. Windows only: there a mapped
+/// file cannot be truncated (the truncation fails instead), while on Unix a
+/// file truncated by another process while mapped kills this one (SIGBUS).
+const MMAP_ALLOWED: bool = cfg!(windows);
+
 /// Copy a file into a writer, choosing the buffer from its size.
+///
+/// Files at or above [`mmap_threshold`] are mapped window by window (on
+/// Windows). If a window cannot be mapped, the rest of the file is read
+/// normally from where the mapping stopped.
 pub(crate) fn copy_file_to<W: Write>(path: &Path, size: u64, writer: &mut W) -> io::Result<()> {
-    let file = open_sequential(path)?;
+    let window = (MMAP_ALLOWED && size >= mmap_threshold()).then_some(MMAP_WINDOW_BYTES);
+    copy_file_with(path, size, writer, window, MappedFile::map_range)
+}
 
-    if size >= mmap_threshold() {
-        let mut offset = 0u64;
+/// [`copy_file_to`] with the mapping window (`None`: no mapping) and the
+/// mapping function given, so tests can make mapping fail.
+fn copy_file_with<W: Write>(
+    path: &Path,
+    size: u64,
+    writer: &mut W,
+    window: Option<u64>,
+    map: impl Fn(&File, u64, u64) -> Option<MappedFile>,
+) -> io::Result<()> {
+    let mut file = open_sequential(path)?;
+    let mut offset = 0u64;
+
+    if let Some(window) = window {
         while offset < size {
-            let len = (size - offset).min(MMAP_WINDOW_BYTES);
-            match MappedFile::map_range(&file, offset, len) {
-                Some(mapping) => {
-                    writer.write_all(mapping.as_slice())?;
-                    offset += len;
-                }
-                None => break,
-            }
+            let len = (size - offset).min(window);
+            let Some(mapping) = map(&file, offset, len) else {
+                break;
+            };
+            writer.write_all(mapping.as_slice())?;
+            offset += len;
         }
-
         if offset == size {
             return Ok(());
         }
-
-        if offset == 0 {
-            let mut file = file;
-            return copy_stream(&mut file, writer, size, None);
-        }
-
-        return Err(io::Error::other(
-            "large-file mapping failed after a partial write",
-        ));
+        file.seek(SeekFrom::Start(offset))?;
     }
 
-    let mut file = file;
-    copy_stream(&mut file, writer, size, None)
+    copy_stream(&mut file, writer, size - offset, None)
 }
 
 /// Write a decompressed entry to disk. Small entries are written directly;
@@ -485,6 +496,35 @@ mod tests {
 
         assert_eq!(read, payload);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Copies a 1 MB file through `copy_file_with` with 256 KB windows, the
+    /// mapping failing from the `fail_from`-th window on.
+    fn copy_with_failing_map(tag: &str, fail_from: usize) -> (Vec<u8>, Vec<u8>, usize) {
+        let path = temp_path(tag);
+        let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        let map = |file: &File, offset, len| {
+            calls.set(calls.get() + 1);
+            if calls.get() > fail_from { None } else { MappedFile::map_range(file, offset, len) }
+        };
+        let mut out = Vec::new();
+        copy_file_with(&path, payload.len() as u64, &mut out, Some(256 * 1024), map).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (out, payload, calls.get())
+    }
+
+    #[test]
+    fn mapping_failure_falls_back_to_reading() {
+        // Mapped throughout, failing at the start, and failing after a partial write.
+        for (fail_from, expected_calls) in [(usize::MAX, 4), (0, 1), (2, 3)] {
+            let (out, payload, calls) = copy_with_failing_map(&format!("mapfail{fail_from}"), fail_from);
+            assert_eq!(out.len(), payload.len(), "fail_from={fail_from}");
+            assert!(out == payload, "fail_from={fail_from}: bytes differ");
+            assert_eq!(calls, expected_calls, "fail_from={fail_from}");
+        }
     }
 
     /// Reads `remaining` bytes of 0xAB and cancels `progress` after

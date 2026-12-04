@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The GUI opens files through the Windows shell API instead of `cmd /c start`, so a file name containing `&` can no longer run commands.
 
 ### Fixed
+- Memory-mapped reads of large input files: when mapping fails partway, the rest of the file is read normally instead of the archive failing. Mapping is now used on Windows only: on Linux and macOS a file truncated while mapped would crash the process.
 - CLI: a missing or wrong password is reported as "Password required: use -p{password}" or "Wrong password" instead of the library's internal error (`PasswordRequired`, `MaybeBadPassword(...)`). Fatal errors exit with code 2, like 7-Zip, and paths in messages use `\` consistently on Windows.
 - Extracting an encrypted 7z where a file cannot be written (full disk, permissions) reports the write error instead of asking for the password again.
 - Existing files are no longer replaced silently on extraction, and `-y` now has an effect.
